@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stock Passport Watchdog — proof before you act</title>
+<style>
+  :root{--bg:#0d1117;--card:#161b22;--line:#2a313a;--text:#e6edf3;--muted:#9aa7b4;
+        --pause:#f85149;--review:#d29922;--ok:#3fb950;--accent:#58a6ff}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+       font:16px/1.55 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif}
+  main{max-width:880px;margin:0 auto;padding:32px 20px 64px}
+  h1{font-size:30px;margin:0 0 6px}
+  .sub{color:var(--muted);margin:0 0 24px}
+  .panel{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:18px}
+  label{display:block;font-size:13px;color:var(--muted);margin:10px 0 4px}
+  input{width:100%;padding:10px 12px;border-radius:9px;border:1px solid var(--line);
+        background:var(--bg);color:var(--text);font-size:16px}
+  .row{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  button{margin-top:16px;background:var(--accent);color:#06121f;border:0;border-radius:9px;
+         padding:11px 20px;font-size:16px;font-weight:650;cursor:pointer}
+  button.secondary{background:transparent;color:var(--accent);border:1px solid var(--accent)}
+  .card{background:var(--card);border:1px solid var(--line);border-left:6px solid var(--muted);
+        border-radius:14px;padding:18px;margin-bottom:14px}
+  .card.PAUSE{border-left-color:var(--pause)} .card.REVIEW{border-left-color:var(--review)}
+  .card.NO_BLOCKER_FOUND{border-left-color:var(--ok)}
+  .verdict{font-weight:750;letter-spacing:.04em}
+  .PAUSE .verdict{color:var(--pause)} .REVIEW .verdict{color:var(--review)}
+  .NO_BLOCKER_FOUND .verdict{color:var(--ok)}
+  .facts{color:var(--muted);margin:6px 0}
+  ul{margin:8px 0 0;padding-left:20px} li{margin:3px 0}
+  code{color:var(--accent);word-break:break-all}
+  .foot{color:var(--muted);font-size:13px;margin-top:26px}
+</style>
+</head>
+<body>
+<main>
+  <h1>🛂 Stock Passport Watchdog</h1>
+  <p class="sub">Before an agent or a person acts on a tokenized stock, stamp a
+  <strong>proof-carrying passport</strong>: keldrin's Asset Check + market context,
+  judged by <em>your</em> policy, with the evidence attached. Free keldrin API —
+  no key, no account, no wallet. Facts, not investment advice;
+  “no blocker found” never means “safe”.</p>
+
+  <section class="panel">
+    <label for="tickers">Positions — ticker or TICKER:QTY, comma separated</label>
+    <input id="tickers" value="NVDA, AAPL:10, MSFT:2">
+    <div class="row">
+      <div><label for="gap">Pause if |DEX vs NAV| exceeds (%)</label>
+      <input id="gap" type="number" step="0.1" value="2"></div>
+      <div><label for="depth">Pause if 2% depth below (USD)</label>
+      <input id="depth" type="number" step="100" value="1000"></div>
+    </div>
+    <button id="run">Stamp passport</button>
+    <button id="download" class="secondary" disabled>Download passport JSON</button>
+    <p class="facts" id="status"></p>
+  </section>
+
+  <div id="results"></div>
+
+  <p class="foot">Powered by <a href="https://usekeldrin.co" style="color:var(--accent)">keldrin</a>
+  (<code>GET /v1/assets/{token}/check</code> + <code>/market-context</code>,
+  tagged <code>?client=stock-passport-watchdog</code>). Same engine as the
+  zero-dependency Python CLI in this repo (<code>passport.py</code>), which also
+  diffs two passports to show exactly what changed. Built for
+  <a href="https://usekeldrin.co/build" style="color:var(--accent)">Builder Campaign 01</a>.</p>
+</main>
+
+<script>
+const CLIENT = "stock-passport-watchdog";
+let lastPassport = null;
+
+async function api(path){
+  const r = await fetch(`https://usekeldrin.co${path}?client=${CLIENT}`);
+  const j = await r.json();
+  if(!r.ok || (j.error && !j.data)) throw new Error((j.error && j.error.message) || r.status);
+  return j.data ?? j;
+}
+const num = v => (typeof v === "number" && isFinite(v)) ? v : null;
+
+function judge(token, qty, check, ctx, policy){
+  const reasons = []; let verdict = "NO_BLOCKER_FOUND";
+  const esc = (v, why) => { const o={NO_BLOCKER_FOUND:0,REVIEW:1,PAUSE:2};
+    if(o[v] > o[verdict]) verdict = v; reasons.push(why); };
+  const checks = (check && check.checks) || [];
+  if(!checks.length) esc("REVIEW","Asset Check returned no checks — unknown, not a pass.");
+  for(const c of checks){
+    if(c.result==="fail") esc("PAUSE",`check '${c.name}' FAILED (${c.code||"no code"})`);
+    else if(c.result==="unknown") esc("REVIEW",`check '${c.name}' is UNKNOWN — unknown never means fine`);
+    else if(c.result==="review") esc("REVIEW",`check '${c.name}' needs review (${c.code||"no code"})`);
+  }
+  if(check && check.status==="verification_failed") esc("PAUSE","keldrin status: verification_failed");
+  else if(check && check.status && check.status!=="all_checks_passed")
+    esc("REVIEW",`keldrin status: ${check.status}`);
+  const nav = num(ctx?.nav?.nav), dex = num(ctx?.dex?.price_usd),
+        depth = num(ctx?.dex?.depth_2pct_usd);
+  const gap = (nav && dex) ? (dex-nav)/nav*100 : null;
+  if(gap===null) esc("REVIEW","NAV/DEX gap unknown — price agreement not confirmed");
+  else if(Math.abs(gap) > policy.max_gap_pct)
+    esc("PAUSE",`NAV/DEX gap ${gap.toFixed(3)}% exceeds your ${policy.max_gap_pct}% limit`);
+  if(depth===null) esc("REVIEW","2% depth unknown — liquidity not confirmed");
+  else if(depth < policy.min_depth_usd)
+    esc("PAUSE",`2% depth $${Math.round(depth).toLocaleString()} below your $${policy.min_depth_usd.toLocaleString()} minimum`);
+  const stale = ctx?.staleness?.state;
+  if(stale === "unexpectedly_stale" || stale === "stale")
+    esc("PAUSE",`NAV staleness: ${stale}`);
+  if(ctx?.dex?.single_pool === true && ctx?.dex?.corroborated !== true)
+    esc("REVIEW","DEX price rests on a single, uncorroborated pool");
+  return { token_input: token, symbol: check?.symbol || ctx?.symbol || token,
+    contract: check?.token || ctx?.token || null, quantity: qty, verdict, reasons,
+    keldrin_status: check?.status || null, nav_usd: nav, dex_price_usd: dex,
+    nav_dex_gap_pct: gap, depth_2pct_usd: depth,
+    value_at_nav_usd: (nav && qty) ? nav*qty : null,
+    proof: { nav_round_id: ctx?.nav?.round_id ?? null, nav_feed: ctx?.feed ?? null,
+             dex_pool: ctx?.dex?.pool ?? null, dex_block: ctx?.dex?.block ?? null,
+             checked_at: check?.checked_at ?? null },
+    checks };
+}
+
+async function run(){
+  const status = document.getElementById("status");
+  const box = document.getElementById("results");
+  box.innerHTML = ""; status.textContent = "Calling keldrin…";
+  const policy = { max_gap_pct: parseFloat(document.getElementById("gap").value)||2,
+                   min_depth_usd: parseFloat(document.getElementById("depth").value)||1000 };
+  const items = document.getElementById("tickers").value.split(",")
+    .map(s=>s.trim()).filter(Boolean).map(s=>{
+      const [t,q] = s.split(":"); return {token:t.trim(), qty:q?parseFloat(q):null}; });
+  const positions = [];
+  for(const {token, qty} of items){
+    try{
+      const check = await api(`/v1/assets/${encodeURIComponent(token)}/check`);
+      let ctx = null; try{ ctx = await api(`/v1/assets/${encodeURIComponent(token)}/market-context`); }catch(e){}
+      positions.push(judge(token, qty, check, ctx, policy));
+    }catch(e){ status.textContent = `Error for ${token}: ${e.message}`; }
+  }
+  lastPassport = { passport_version:1, tool:CLIENT,
+    generated_at:new Date().toISOString(),
+    source:"keldrin free API — facts with evidence, not investment advice",
+    policy, positions };
+  document.getElementById("download").disabled = !positions.length;
+  status.textContent = positions.length
+    ? `Stamped ${positions.length} position(s) at ${lastPassport.generated_at}` : "";
+  for(const p of positions){
+    const facts = [
+      p.nav_usd!=null && `NAV $${p.nav_usd.toFixed(4)}`,
+      p.dex_price_usd!=null && `DEX $${p.dex_price_usd.toFixed(4)}`,
+      p.nav_dex_gap_pct!=null && `gap ${p.nav_dex_gap_pct>=0?"+":""}${p.nav_dex_gap_pct.toFixed(3)}%`,
+      p.depth_2pct_usd!=null && `2% depth $${Math.round(p.depth_2pct_usd).toLocaleString()}`,
+      p.value_at_nav_usd!=null && `value@NAV $${p.value_at_nav_usd.toFixed(2)}`,
+      p.proof.nav_round_id!=null && `NAV round ${p.proof.nav_round_id}`,
+      p.proof.dex_block!=null && `DEX block ${p.proof.dex_block}`,
+    ].filter(Boolean).join(" · ");
+    const el = document.createElement("article");
+    el.className = `card ${p.verdict}`;
+    el.innerHTML = `<span class="verdict">[${p.verdict}]</span> <strong>${p.symbol}</strong>
+      ${p.quantity!=null?`x${p.quantity}`:""} <span class="facts">(keldrin: ${p.keldrin_status||"unknown"})</span>
+      <p class="facts">${facts}</p>
+      <ul>${p.checks.map(c=>`<li>check ${c.name}: <strong>${c.result}</strong>${c.code?` (${c.code})`:""}</li>`).join("")}</ul>
+      ${p.reasons.length?`<ul>${p.reasons.map(r=>`<li>→ ${r}</li>`).join("")}</ul>`:""}`;
+    box.appendChild(el);
+  }
+}
+document.getElementById("run").addEventListener("click", run);
+document.getElementById("download").addEventListener("click", () => {
+  const blob = new Blob([JSON.stringify(lastPassport,null,2)],{type:"application/json"});
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = "stock-passport.json"; a.click();
+  URL.revokeObjectURL(a.href);
+});
+run();
+</script>
+</body>
+</html>
